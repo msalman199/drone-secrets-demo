@@ -1,0 +1,526 @@
+Lab 9: Managing Secrets in Drone CI
+Lab Objectives
+By the end of this lab, you will be able to:
+
+Install and configure Drone CI server and runner alongside a self-hosted Gitea instance on a single Linux machine
+Register a Drone OAuth application in Gitea and connect Drone to Gitea as its source code management provider
+Push a sample application with a .drone.yml pipeline to Gitea and activate it in Drone
+Store sensitive data securely using Drone CI's secrets management system and consume those secrets in pipeline steps
+Trigger a real build, confirm secrets are correctly injected, and verify the pipeline output in the Drone web UI
+Troubleshoot common issues related to Drone/Gitea integration and secrets handling
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Linux command line operations
+Familiarity with Git version control system
+Basic knowledge of CI/CD concepts
+Understanding of YAML syntax
+Basic knowledge of Docker containers
+Familiarity with environment variables
+Lab Environment
+Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated Linux machine. The provided machine is bare metal with no pre-installed tools, so you will install all required software during the lab exercises.
+
+Install the required tools before starting Task 1:
+
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y curl wget git jq docker.io docker-compose
+sudo systemctl start docker
+sudo systemctl enable docker
+sudo usermod -aG docker $USER
+newgrp docker
+docker --version
+docker-compose --version
+Task 1: Deploy Drone CI and Gitea, and Connect Them via OAuth
+In this task you will stand up Gitea (the Git server), Drone server, and a Drone Docker runner, then wire Drone to Gitea using an OAuth application so that Drone can see and build repositories.
+
+Subtask 1.1: Create the Project and Docker Compose Configuration
+mkdir -p ~/drone-secrets-lab
+cd ~/drone-secrets-lab
+mkdir -p data/gitea data/drone sample-app
+Ports must not collide. Gitea will use host port 3001 for HTTP and 2222 for SSH. Drone server uses 8080. The Drone Docker runner does not need to publish any host port at all â it only needs to reach the Drone server over the internal Docker network, so it will not be exposed to the host.
+
+cat > docker-compose.yml << 'EOF'
+version: '3.8'
+
+services:
+  gitea:
+    image: gitea/gitea:1.20
+    container_name: gitea
+    environment:
+      - USER_UID=1000
+      - USER_GID=1000
+      - GITEA__database__DB_TYPE=sqlite3
+      - GITEA__security__INSTALL_LOCK=true
+      - GITEA__server__DOMAIN=localhost
+      - GITEA__server__ROOT_URL=http://localhost:3001/
+      - GITEA__server__HTTP_PORT=3000
+    volumes:
+      - ./data/gitea:/data
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    ports:
+      - "3001:3000"
+      - "2222:22"
+    restart: unless-stopped
+
+  drone-server:
+    image: drone/drone:2
+    container_name: drone-server
+    depends_on:
+      - gitea
+    ports:
+      - "8080:80"
+    volumes:
+      - ./data/drone:/data
+    environment:
+      - DRONE_GITEA_SERVER=http://gitea:3000
+      - DRONE_GITEA_CLIENT_ID=${DRONE_GITEA_CLIENT_ID}
+      - DRONE_GITEA_CLIENT_SECRET=${DRONE_GITEA_CLIENT_SECRET}
+      - DRONE_RPC_SECRET=super-secret-rpc-key
+      - DRONE_SERVER_HOST=localhost:8080
+      - DRONE_SERVER_PROTO=http
+      - DRONE_USER_CREATE=username:admin,admin:true
+      - DRONE_LOGS_DEBUG=true
+    restart: unless-stopped
+
+  drone-runner:
+    image: drone/drone-runner-docker:1
+    container_name: drone-runner
+    depends_on:
+      - drone-server
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - DRONE_RPC_PROTO=http
+      - DRONE_RPC_HOST=drone-server
+      - DRONE_RPC_SECRET=super-secret-rpc-key
+      - DRONE_RUNNER_CAPACITY=2
+      - DRONE_RUNNER_NAME=docker-runner
+    restart: unless-stopped
+EOF
+Note that DRONE_GITEA_SERVER points at http://gitea:3000 â the internal container name and internal port â because Drone and Gitea talk to each other over the Docker Compose network, not through the host-mapped port 3001.
+
+Create a placeholder .env file. You will fill in the real OAuth values in Subtask 1.3, after Gitea generates them.
+
+cat > .env << 'EOF'
+DRONE_GITEA_CLIENT_ID=placeholder
+DRONE_GITEA_CLIENT_SECRET=placeholder
+EOF
+Subtask 1.2: Start Gitea First and Complete the Web Installer
+Drone server will fail to start meaningfully without valid OAuth credentials, so bring up Gitea alone first.
+
+docker-compose up -d gitea
+sleep 15
+docker-compose ps gitea
+Open a browser to http://<your-lab-machine-ip>:3001. Gitea will show its first-run installation page. Because GITEA__security__INSTALL_LOCK=true is set, the installer is already configured to skip manual database setup, but you still need to create the administrator account on first load:
+
+Gitea will redirect you to the sign-up/initial admin screen (or directly to a login page if the lock already created defaults). If prompted to create an administrator account, use:
+Username: admin
+Password: admin12345
+Email: admin@localhost.local
+Log in with those credentials at http://<your-lab-machine-ip>:3001.
+Deliverable: You can log into Gitea at http://<your-lab-machine-ip>:3001 with the admin account and see the empty Gitea dashboard ("No repositories found"). Confirm with:
+
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:3001/
+Expected output: 200.
+
+Subtask 1.3: Register a Drone OAuth Application in Gitea
+Still logged in to Gitea as admin:
+
+Click your avatar (top right) and go to Settings.
+Open the Applications tab.
+Under "Manage OAuth2 Applications", create a new application:
+Application Name: drone
+Redirect URI: http://localhost:8080/login
+Click Create Application. Gitea will display a Client ID and Client Secret exactly once â copy both immediately.
+Update your .env file with the real values:
+
+cd ~/drone-secrets-lab
+cat > .env << 'EOF'
+DRONE_GITEA_CLIENT_ID=paste-your-client-id-here
+DRONE_GITEA_CLIENT_SECRET=paste-your-client-secret-here
+EOF
+Deliverable: .env contains the real Client ID and Client Secret copied from Gitea's Applications page (not the word "placeholder").
+
+Subtask 1.4: Start Drone Server and Runner
+docker-compose up -d
+sleep 15
+docker-compose ps
+Expected output: three containers (gitea, drone-server, drone-runner) all showing state Up.
+
+Verify Drone is reachable and correctly loaded the Gitea OAuth settings:
+
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/
+docker-compose logs drone-server | grep -i gitea
+Open http://<your-lab-machine-ip>:8080 in your browser. Click Continue, which redirects to Gitea's OAuth authorization page. Click Authorize Application. Gitea redirects you back to Drone, now logged in as admin.
+
+Deliverable: You are logged into the Drone web UI at http://<your-lab-machine-ip>:8080 and see the repository sync screen (initially showing no activated repositories). This confirms the Drone-Gitea OAuth handshake is working end to end.
+
+Task 2: Push a Pipeline to Gitea and Activate It in Drone
+Subtask 2.1: Create the Sample Application and Pipeline
+cd ~/drone-secrets-lab/sample-app
+
+cat > package.json << 'EOF'
+{
+  "name": "drone-secrets-demo",
+  "version": "1.0.0",
+  "description": "Demo app for Drone CI secrets management",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "test": "echo 'Running tests...' && exit 0"
+  },
+  "dependencies": {
+    "express": "^4.18.0"
+  }
+}
+EOF
+
+cat > app.js << 'EOF'
+const express = require('express');
+const app = express();
+const port = process.env.PORT || 3000;
+
+const apiKey = process.env.API_KEY || 'default-key';
+const dbPassword = process.env.DB_PASSWORD || 'default-password';
+const secretToken = process.env.SECRET_TOKEN || 'default-token';
+
+app.get('/', (req, res) => {
+  res.json({
+    message: 'Hello from Drone CI Secrets Demo!',
+    environment: process.env.NODE_ENV || 'development',
+    hasApiKey: !!apiKey && apiKey !== 'default-key',
+    hasDbPassword: !!dbPassword && dbPassword !== 'default-password',
+    hasSecretToken: !!secretToken && secretToken !== 'default-token'
+  });
+});
+
+app.get('/health', (req, res) => {
+  res.json({ status: 'healthy', timestamp: new Date().toISOString() });
+});
+
+app.listen(port, () => {
+  console.log(`Server running on port ${port}`);
+  console.log('Secrets status:');
+  console.log(`- API Key: ${apiKey !== 'default-key' ? 'Configured' : 'Using default'}`);
+  console.log(`- DB Password: ${dbPassword !== 'default-password' ? 'Configured' : 'Using default'}`);
+  console.log(`- Secret Token: ${secretToken !== 'default-token' ? 'Configured' : 'Using default'}`);
+});
+EOF
+
+cat > Dockerfile << 'EOF'
+FROM node:16-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm install
+COPY . .
+EXPOSE 3000
+CMD ["npm", "start"]
+EOF
+
+cat > .gitignore << 'EOF'
+node_modules/
+npm-debug.log*
+.env
+.env.local
+.env.production
+*.log
+EOF
+
+cat > .drone.yml << 'EOF'
+kind: pipeline
+type: docker
+name: secrets-demo
+
+steps:
+- name: install-dependencies
+  image: node:16-alpine
+  commands:
+  - npm install
+
+- name: run-tests
+  image: node:16-alpine
+  commands:
+  - npm test
+
+- name: build-with-secrets
+  image: node:16-alpine
+  environment:
+    API_KEY:
+      from_secret: api_key
+    DB_PASSWORD:
+      from_secret: db_password
+    SECRET_TOKEN:
+      from_secret: secret_token
+  commands:
+  - echo "Building application with secrets..."
+  - test -n "$API_KEY" && echo "API Key: Configured" || echo "API Key: Missing"
+  - test -n "$DB_PASSWORD" && echo "DB Password: Configured" || echo "DB Password: Missing"
+  - test -n "$SECRET_TOKEN" && echo "Secret Token: Configured" || echo "Secret Token: Missing"
+
+- name: security-scan
+  image: alpine:latest
+  environment:
+    SECURITY_TOKEN:
+      from_secret: security_scan_token
+  commands:
+  - echo "Running security scan..."
+  - test -n "$SECURITY_TOKEN" && echo "Security token: Configured" || echo "Security token: Missing"
+  - echo "Security scan completed successfully"
+
+trigger:
+  branch:
+  - main
+  event:
+  - push
+EOF
+Subtask 2.2: Create the Repository in Gitea and Push Your Code
+In the Gitea web UI, click the + icon (top right) then New Repository:
+
+Owner: admin
+Repository Name: drone-secrets-demo
+Visibility: Public
+Do not initialize with a README (leave it empty so your local push becomes the first commit)
+Click Create Repository. Gitea shows you the empty repository's clone instructions.
+
+Back in your terminal, initialize Git in sample-app, commit, and push to Gitea over HTTP:
+
+cd ~/drone-secrets-lab/sample-app
+
+git init
+git config user.name "Drone Lab User"
+git config user.email "admin@localhost.local"
+git add .
+git commit -m "Initial commit: Drone CI secrets demo application"
+git branch -M main
+
+git remote add origin http://admin:admin12345@localhost:3001/admin/drone-secrets-demo.git
+git push -u origin main
+If your lab machine is accessed by a different hostname or IP than localhost from your browser, use that same address in the git remote add URL so the push reaches the same Gitea instance you configured Drone against.
+
+Deliverable: Refreshing the Gitea repository page at http://<your-lab-machine-ip>:3001/admin/drone-secrets-demo shows your files (app.js, package.json, Dockerfile, .drone.yml) and one commit in the history.
+
+Subtask 2.3: Activate the Repository in Drone
+Go to the Drone web UI at http://<your-lab-machine-ip>:8080.
+Click Sync (top left, next to your username) to force Drone to refresh its repository list from Gitea.
+Find admin/drone-secrets-demo in the list and click the toggle/Activate button next to it.
+Drone will show the repository's settings page, confirming it is now activated with a webhook automatically registered in Gitea.
+Verify the webhook was created in Gitea: go to the repository's Settings > Webhooks tab in Gitea. You should see one webhook pointing to your Drone server's /hook endpoint.
+
+Deliverable: The repository admin/drone-secrets-demo appears in Drone's activated repository list, and Gitea's repository Settings > Webhooks tab shows a webhook targeting Drone.
+
+Task 3: Configure Secrets and Trigger a Verified Build
+Subtask 3.1: Install the Drone CLI and Generate a Personal Token
+curl -L https://github.com/harness/drone-cli/releases/latest/download/drone_linux_amd64.tar.gz | tar zx
+sudo mv drone /usr/local/bin/
+drone --version
+Get your personal Drone token from the web UI: click your avatar (top right) in Drone, then User Settings. Copy the token shown there.
+
+export DRONE_SERVER=http://localhost:8080
+export DRONE_TOKEN=paste-your-drone-token-here
+
+drone info
+Expected output: your Drone username (admin) and account details, confirming the CLI is authenticated.
+
+Subtask 3.2: Create Secrets on the Repository
+Add each secret required by .drone.yml directly to the activated repository:
+
+drone secret add \
+  --repository admin/drone-secrets-demo \
+  --name api_key \
+  --data "my-super-secret-api-key-12345"
+
+drone secret add \
+  --repository admin/drone-secrets-demo \
+  --name db_password \
+  --data "secure-database-password-67890"
+
+drone secret add \
+  --repository admin/drone-secrets-demo \
+  --name secret_token \
+  --data "jwt-secret-token-abcdef123456"
+
+drone secret add \
+  --repository admin/drone-secrets-demo \
+  --name security_scan_token \
+  --data "security-scan-token-secure123"
+List the secrets to confirm they were created (values are never displayed, only names):
+
+drone secret ls --repository admin/drone-secrets-demo
+Expected output: a table listing api_key, db_password, secret_token, and security_scan_token.
+
+Deliverable: drone secret ls --repository admin/drone-secrets-demo lists all four secret names.
+
+Subtask 3.3: Trigger a Build and Confirm Secret Injection
+Trigger a build directly from the CLI against the main branch you already pushed:
+
+drone build create admin/drone-secrets-demo --branch main
+This returns a build number. Watch it run and stream logs:
+
+drone build info admin/drone-secrets-demo 1
+drone build logs admin/drone-secrets-demo 1
+(Replace 1 with the actual build number returned by drone build create if different.)
+
+Alternatively, trigger a build the normal CI way by making a small change and pushing again, which fires the Gitea webhook automatically:
+
+cd ~/drone-secrets-lab/sample-app
+echo "# Drone Secrets Demo" > README.md
+git add README.md
+git commit -m "Add README to trigger pipeline"
+git push origin main
+Open the Drone web UI, click on admin/drone-secrets-demo, and watch the new build execute in real time.
+
+Deliverable: In the Drone UI, the secrets-demo pipeline completes with all four steps (install-dependencies, run-tests, build-with-secrets, security-scan) showing a green success status. The build-with-secrets step log shows the lines API Key: Configured, DB Password: Configured, and Secret Token: Configured (never the actual secret values), and the security-scan step log shows Security token: Configured.
+
+Subtask 3.4: Validate the Setup with a Script
+cd ~/drone-secrets-lab
+cat > validate-secrets.sh << 'EOF'
+#!/bin/bash
+set -e
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+REPO_NAME=${REPO_NAME:-"admin/drone-secrets-demo"}
+
+print_success() { echo -e "${GREEN}[OK]${NC} $1"; }
+print_error()   { echo -e "${RED}[FAIL]${NC} $1"; }
+print_info()    { echo -e "${BLUE}[INFO]${NC} $1"; }
+
+errors=0
+
+print_info "Checking Docker containers..."
+for c in gitea drone-server drone-runner; do
+  if docker ps --format '{{.Names}}' | grep -q "^${c}$"; then
+    print_success "Container running: $c"
+  else
+    print_error "Container not running: $c"
+    errors=$((errors + 1))
+  fi
+done
+
+print_info "Checking Drone CLI connectivity..."
+if drone info >/dev/null 2>&1; then
+  print_success "Drone CLI authenticated"
+else
+  print_error "Drone CLI cannot authenticate (check DRONE_SERVER / DRONE_TOKEN)"
+  errors=$((errors + 1))
+fi
+
+print_info "Checking repository activation..."
+if drone repo info "$REPO_NAME" >/dev/null 2>&1; then
+  print_success "Repository is activated in Drone: $REPO_NAME"
+else
+  print_error "Repository is not activated in Drone: $REPO_NAME"
+  errors=$((errors + 1))
+fi
+
+print_info "Checking secrets..."
+for s in api_key db_password secret_token security_scan_token; do
+  if drone secret ls --repository "$REPO_NAME" | grep -q "$s"; then
+    print_success "Secret present: $s"
+  else
+    print_error "Secret missing: $s"
+    errors=$((errors + 1))
+  fi
+done
+
+print_info "Checking latest build status..."
+latest_status=$(drone build ls "$REPO_NAME" --format "{{.Status}}" | head -n 1)
+if [ "$latest_status" = "success" ]; then
+  print_success "Latest build status: success"
+else
+  print_error "Latest build status: ${latest_status:-unknown}"
+  errors=$((errors + 1))
+fi
+
+echo ""
+if [ "$errors" -eq 0 ]; then
+  print_success "All validations passed. Environment is fully functional."
+else
+  print_error "Validation completed with $errors error(s)."
+  exit 1
+fi
+EOF
+
+chmod +x validate-secrets.sh
+./validate-secrets.sh
+Deliverable: Running ./validate-secrets.sh prints [OK] for all three containers, Drone CLI connectivity, repository activation, all four secrets, and a latest build status of success.
+
+Troubleshooting Common Issues
+Issue 1: Drone Login Redirects to an OAuth Error Page
+Problem: Clicking "Continue" on the Drone login page returns an OAuth error from Gitea.
+
+Solution:
+
+# Confirm the Client ID/Secret in .env match exactly what Gitea displayed
+cat .env
+
+# Confirm the redirect URI registered in Gitea is exactly:
+# http://localhost:8080/login
+# (must match DRONE_SERVER_HOST/DRONE_SERVER_PROTO in docker-compose.yml)
+
+# Recreate drone-server after fixing .env
+docker-compose up -d --force-recreate drone-server
+docker-compose logs drone-server | tail -30
+Issue 2: Secrets Not Available in Pipeline
+Problem: Pipeline steps show Missing for a secret name.
+
+Solution:
+
+# Confirm the secret exists on the exact repository slug used by the pipeline
+drone secret ls --repository admin/drone-secrets-demo
+
+# Confirm the secret name in .drone.yml matches exactly (case-sensitive)
+grep -A 2 "from_secret" sample-app/.drone.yml
+
+# Re-add the secret if it is missing or misspelled
+drone secret add --repository admin/drone-secrets-demo --name api_key --data "my-super-secret-api-key-12345"
+
+# Trigger a fresh build so the corrected secret is picked up
+drone build create admin/drone-secrets-demo --branch main
+Issue 3: Docker Permission Issues
+Problem: Docker commands fail with permission errors.
+
+Solution:
+
+sudo usermod -aG docker $USER
+newgrp docker
+sudo systemctl restart docker
+docker ps
+Issue 4: Container Startup Issues or Port Conflicts
+Problem: Drone, Gitea, or the runner container fails to start, or docker-compose up reports a port already in use.
+
+Solution:
+
+# Inspect logs for the failing service
+docker-compose logs gitea
+docker-compose logs drone-server
+docker-compose logs drone-runner
+
+# Check for host port conflicts (8080, 3001, 2222)
+sudo ss -tulpn | grep -E "8080|3001|2222"
+
+# Check available disk space and memory
+df -h
+free -h
+
+# Full restart of the stack
+docker-compose down
+docker-compose up -d
+Best Practices for Secrets in Drone CI
+Never hard-code secret values inside .drone.yml or application source files; always reference them with from_secret so the raw value never appears in version control.
+Scope secrets to the specific repository that needs them rather than creating broad, shared secrets across unrelated projects.
+Rotate secrets periodically (API keys, tokens, passwords) and update them in Drone with drone secret update rather than leaving long-lived credentials in place indefinitely.
+Avoid printing secret values in pipeline logs; only print whether a secret is present (as this lab's pipeline does), never the value itself.
+Restrict who can edit .drone.yml and trigger builds on protected branches, since anyone who can modify the pipeline can potentially exfiltrate a secret's value through a crafted step.
+Use per-environment secrets (staging vs. production) instead of one shared secret to limit blast radius if a single environment is compromised.
+Expected Outcomes
+A running Gitea and Drone CI stack on a single host, connected through a working OAuth integration
+A pushed Git repository whose pipeline runs automatically on Gitea webhook events and successfully consumes Drone secrets
+A working validate-secrets.sh script that confirms containers, authentication, repository activation, secrets, and build status are all healthy
+Conclusion
+In this lab you built a complete, working CI/CD environment from nothing: Gitea as the source control server, Drone as the CI orchestrator, and a Docker runner to execute pipelines, all wired together through a real OAuth application rather than a simulated one. You pushed an actual application and pipeline definition to Gitea, activated it in Drone, created repository-scoped secrets with the Drone CLI, and triggered builds that proved those secrets were injected correctly without ever exposing their values in logs. Along the way you practiced diagnosing the kinds of integration failures â OAuth misconfiguration, missing secrets, port conflicts, and permission issues â that are common when standing up self-hosted CI infrastructure. You now have both a reusable environment and a validation script that confirms, end to end, that a Git push can flow through a webhook into a secured, secret-aware build pipeline.
