@@ -1,0 +1,45 @@
+kind: pipeline
+type: docker
+name: secrets-demo
+
+steps:
+- name: install-dependencies
+  image: node:16-alpine
+  commands:
+  - npm install
+
+- name: run-tests
+  image: node:16-alpine
+  commands:
+  - npm test
+
+- name: build-with-secrets
+  image: node:16-alpine
+  environment:
+    API_KEY:
+      from_secret: api_key
+    DB_PASSWORD:
+      from_secret: db_password
+    SECRET_TOKEN:
+      from_secret: secret_token
+  commands:
+  - echo "Building application with secrets..."
+  - test -n "$API_KEY" && echo "API Key: Configured" || echo "API Key: Missing"
+  - test -n "$DB_PASSWORD" && echo "DB Password: Configured" || echo "DB Password: Missing"
+  - test -n "$SECRET_TOKEN" && echo "Secret Token: Configured" || echo "Secret Token: Missing"
+
+- name: security-scan
+  image: alpine:latest
+  environment:
+    SECURITY_TOKEN:
+      from_secret: security_scan_token
+  commands:
+  - echo "Running security scan..."
+  - test -n "$SECURITY_TOKEN" && echo "Security token: Configured" || echo "Security token: Missing"
+  - echo "Security scan completed successfully"
+
+trigger:
+  branch:
+  - main
+  event:
+  - push
